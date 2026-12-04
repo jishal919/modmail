@@ -18,8 +18,10 @@ const client = new Client({
 const db = new sqlite3.Database(DB_PATH);
 const webhookParts = process.env.WELCOME_WEBHOOK_URL?.match(/\/webhooks\/(\d+)\/([^/]+)/);
 const welcomeWebhook = webhookParts ? new WebhookClient({ id: webhookParts[1], token: webhookParts[2] }) : null;
+const BAN_DURATION_MS = 10 * 24 * 60 * 60 * 1000;
 const inactivityTimers = new Map();
 const closingTickets = new Set();
+const frozenThreads = new Set();
 
 const products = {
     'terminal-lite-messenger': { label: 'Terminal Lite Messenger', channelId: '1272106705437589607' },
@@ -51,7 +53,8 @@ async function migrateDatabase() {
     const additions = {
         ticket_id: 'TEXT', created_at: 'INTEGER', closed_at: 'INTEGER',
         closure_reason: 'TEXT', closed_by: 'TEXT', last_moderator_message_at: 'INTEGER',
-        inactivity_warning_sent_at: 'INTEGER', assigned_mod_id: 'TEXT'
+        inactivity_warning_sent_at: 'INTEGER', assigned_mod_id: 'TEXT',
+        is_frozen: 'INTEGER', ban_expires_at: 'INTEGER'
     };
     for (const [name, type] of Object.entries(additions)) {
         if (!names.has(name)) await run(`ALTER TABLE threads ADD COLUMN ${name} ${type}`);
@@ -264,7 +267,7 @@ async function closeTicket(ticket, reasonInput, options = {}) {
 
 function scheduleInactivity(ticket, lastModeratorMessageAt = ticket.last_moderator_message_at) {
     clearInactivityTimer(ticket.ticket_id);
-    if (!lastModeratorMessageAt || ticket.status !== 'open') return;
+    if (!lastModeratorMessageAt || ticket.status !== 'open' || ticket.is_frozen || frozenThreads.has(ticket.user_id)) return;
     const elapsed = Date.now() - Number(lastModeratorMessageAt);
     const warningDelay = Math.max(0, WARNING_DELAY - elapsed);
     const closeDelay = Math.max(0, CLOSE_DELAY - elapsed);
@@ -303,7 +306,7 @@ async function allocateTicket(userId, productKey, initialMessage) {
         const now = Date.now();
         await run("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('last_ticket_id', ?)", [ticketId]);
         const updated = await run(`UPDATE threads SET ticket_id = ?, status = ?, category = ?, initial_message = ?, created_at = ?,
-            thread_channel_id = NULL, closed_at = NULL, closure_reason = NULL, closed_by = NULL, last_moderator_message_at = NULL, inactivity_warning_sent_at = NULL, assigned_mod_id = NULL, last_interaction_time = ?
+            thread_channel_id = NULL, closed_at = NULL, closure_reason = NULL, closed_by = NULL, last_moderator_message_at = NULL, inactivity_warning_sent_at = NULL, assigned_mod_id = NULL, is_frozen = 0, ban_expires_at = NULL, last_interaction_time = ?
             WHERE user_id = ? AND status = 'awaiting-product'`,
             [ticketId, 'creating', productKey, initialMessage, now, now, userId]);
         if (updated.changes !== 1) throw new Error('Ticket state changed concurrently');
@@ -319,7 +322,9 @@ client.once('ready', async () => {
     console.log(`Logged in as ${client.user.tag}`);
     client.user.setActivity('Terminal support tickets', { type: 'WATCHING' });
     await migrateDatabase();
-    const openTickets = await all("SELECT * FROM threads WHERE status = 'open' AND last_moderator_message_at IS NOT NULL");
+    const frozenRows = await all("SELECT user_id FROM threads WHERE status = 'open' AND is_frozen = 1");
+    for (const row of frozenRows) frozenThreads.add(row.user_id);
+    const openTickets = await all("SELECT * FROM threads WHERE status = 'open' AND last_moderator_message_at IS NOT NULL AND (is_frozen IS NULL OR is_frozen = 0)");
     for (const ticket of openTickets) scheduleInactivity(ticket);
 });
 
@@ -334,8 +339,15 @@ client.on('guildMemberAdd', async member => {
 client.on('messageCreate', async message => {
     if (message.author.bot) return;
     if (!message.guild) {
-        const ticket = await get('SELECT * FROM threads WHERE user_id = ?', [message.author.id]).catch(error => { console.error(error); return null; });
-        if (ticket?.status === 'blocked') return;
+        let ticket = await get('SELECT * FROM threads WHERE user_id = ?', [message.author.id]).catch(error => { console.error(error); return null; });
+        if (ticket?.status === 'blocked') {
+            if (ticket.ban_expires_at && Date.now() >= Number(ticket.ban_expires_at)) {
+                await run("UPDATE threads SET status = 'closed', ban_expires_at = NULL WHERE user_id = ?", [message.author.id]);
+                ticket = { ...ticket, status: 'closed', ban_expires_at: null };
+            } else {
+                return;
+            }
+        }
         if (ticket?.status === 'open') {
             const thread = await client.channels.fetch(ticket.thread_channel_id).catch(() => null);
             if (thread) {
@@ -355,11 +367,153 @@ client.on('messageCreate', async message => {
         return;
     }
 
+    const trimmed = message.content.trim();
+    if (/^!modmailhelp(?:\s|$)/i.test(trimmed)) {
+        const helpEmbed = new MessageEmbed()
+            .setTitle('Bot Command Guide')
+            .setDescription('Here are the available commands for interacting with the support bot.')
+            .setColor(THEME)
+            .addFields(
+                { name: '!modmailhelp', value: 'Displays this help message and the available commands.' },
+                { name: '!ban [reason]', value: 'Bans the ticket user from the bot for 10 days. Run inside a ticket thread.' },
+                { name: '!unban', value: 'Unbans the user and closes/deletes the ticket thread.' },
+                { name: '!close [reason]', value: 'Closes and deletes the current ticket thread with an optional reason.' },
+                { name: '!freeze', value: 'Pauses the automatic inactivity closure timer for this thread.' },
+                { name: '!unfreeze', value: 'Resumes the automatic inactivity closure timer for this thread.' }
+            )
+            .setFooter(`Requested by ${message.author.tag}`, message.author.displayAvatarURL({ dynamic: true }))
+            .setTimestamp();
+        await message.channel.send({ embeds: [helpEmbed] }).catch(error => console.error('Failed to send !modmailhelp:', error.message));
+        return;
+    }
+
     if (!message.channel.isThread()) return;
     const ticket = await get('SELECT * FROM threads WHERE thread_channel_id = ?', [message.channel.id]).catch(() => null);
-    if (!ticket || ticket.status !== 'open') return;
+    if (!ticket) return;
 
-    const closeMatch = message.content.trim().match(/^!close(?:\s+([\s\S]*))?$/i);
+    const banMatch = trimmed.match(/^!ban(?:\s+([\s\S]*))?$/i);
+    if (banMatch && (ticket.status === 'open' || ticket.status === 'blocked')) {
+        if (!message.member?.permissions.has('MANAGE_THREADS')) {
+            return message.reply('You need the Manage Threads permission to ban a user.');
+        }
+        if (ticket.status === 'blocked') {
+            return message.reply('This user is already banned.');
+        }
+        const reason = (banMatch[1] || '').trim() || 'No reason provided';
+        const banExpiresAt = Date.now() + BAN_DURATION_MS;
+        clearInactivityTimer(ticket.ticket_id);
+        frozenThreads.delete(ticket.user_id);
+        await run(
+            "UPDATE threads SET status = 'blocked', is_frozen = 0, ban_expires_at = ?, closure_reason = ? WHERE user_id = ?",
+            [banExpiresAt, reason, ticket.user_id]
+        );
+        const user = await client.users.fetch(ticket.user_id).catch(() => null);
+        if (user) {
+            const unblockDate = formatDateTime(banExpiresAt);
+            const blockEmbed = new MessageEmbed()
+                .setTitle('You have been Banned')
+                .setDescription('You are banned from interacting with Modmail. The ban will last for **10 days**.')
+                .addFields(
+                    { name: 'Reason:', value: reason, inline: true },
+                    { name: 'Ban Duration:', value: '10 days', inline: true },
+                    { name: 'Unblock Date:', value: unblockDate, inline: true }
+                )
+                .setColor('#FF0000')
+                .setFooter(`You will be unblocked on ${unblockDate}`);
+            await user.send({ embeds: [blockEmbed] }).catch(error => console.error('Could not DM banned user:', error.message));
+        }
+        await message.channel.send('This user has been banned for 10 days.').catch(() => null);
+        return;
+    }
+
+    if (/^!unban(?:\s|$)/i.test(trimmed)) {
+        if (!message.member?.permissions.has('MANAGE_THREADS')) {
+            return message.reply('You need the Manage Threads permission to unban a user.');
+        }
+        if (ticket.status !== 'blocked') {
+            return message.reply('This user is not banned.');
+        }
+        if (closingTickets.has(ticket.user_id)) return;
+        closingTickets.add(ticket.user_id);
+        try {
+            const now = Date.now();
+            const ticketId = ticket.ticket_id || message.channel.name || ticket.thread_channel_id;
+            const categoryLabel = products[ticket.category]?.label || ticket.category || 'Others';
+            const closedByMention = `<@${message.author.id}>`;
+            const user = await client.users.fetch(ticket.user_id).catch(() => null);
+            const { prepareTranscript, uploadTranscript } = require('./transcriptManager');
+            const transcriptContent = await prepareTranscript(message.channel, { ...ticket, ticket_id: ticketId });
+
+            await deleteTicketThread(message.channel, 'Ban lifted, thread deleted');
+
+            await run(
+                "UPDATE threads SET status = 'closed', closed_at = ?, closure_reason = ?, closed_by = ?, assigned_mod_id = NULL, ban_expires_at = NULL WHERE user_id = ?",
+                [now, 'Ban lifted', message.author.id, ticket.user_id]
+            );
+            await uploadTranscript(
+                message.channel,
+                { ...ticket, ticket_id: ticketId },
+                { reason: 'Ban lifted', closedBy: closedByMention, closedAt: now, ticketOwner: user },
+                transcriptContent
+            ).catch(error => console.error(`Transcript upload failed for unban ticket ${ticketId}:`, error));
+
+            if (user) {
+                const unbanEmbed = new MessageEmbed()
+                    .setTitle('Your Ban Has Been Lifted')
+                    .setDescription('Your ban has been lifted by the moderation team. The previous thread has been deleted.')
+                    .addFields({ name: 'What Next?', value: 'You can send a new message to create a new thread if you need further assistance.', inline: false })
+                    .setColor('#00FF00')
+                    .setFooter(`Your ban was lifted on ${formatDateTime(now)}`);
+                await user.send({ embeds: [unbanEmbed] }).catch(error => console.error('Could not DM unbanned user:', error.message));
+            }
+
+            await logTicketClosed({
+                ticketId,
+                categoryLabel,
+                createdByUserId: ticket.user_id,
+                closedByMention,
+                closedAt: now,
+                reason: 'Ban lifted'
+            });
+        } catch (error) {
+            console.error(`Failed to unban/close ticket ${ticket.ticket_id || ticket.user_id}:`, error);
+            await message.reply(`Could not unban and close this ticket: ${error.message}`).catch(() => null);
+        } finally {
+            closingTickets.delete(ticket.user_id);
+        }
+        return;
+    }
+
+    if (ticket.status !== 'open') return;
+
+    if (/^!freeze(?:\s|$)/i.test(trimmed)) {
+        if (!message.member?.permissions.has('MANAGE_THREADS')) {
+            return message.reply('You need the Manage Threads permission to freeze a ticket.');
+        }
+        if (frozenThreads.has(ticket.user_id) || ticket.is_frozen) {
+            return message.reply('This thread is already frozen.');
+        }
+        frozenThreads.add(ticket.user_id);
+        clearInactivityTimer(ticket.ticket_id);
+        await run('UPDATE threads SET is_frozen = 1 WHERE user_id = ?', [ticket.user_id]);
+        await message.channel.send('The auto-close timer has been frozen for this thread.').catch(() => null);
+        return;
+    }
+
+    if (/^!unfreeze(?:\s|$)/i.test(trimmed)) {
+        if (!message.member?.permissions.has('MANAGE_THREADS')) {
+            return message.reply('You need the Manage Threads permission to unfreeze a ticket.');
+        }
+        if (!frozenThreads.has(ticket.user_id) && !ticket.is_frozen) {
+            return message.reply('This thread is not currently frozen.');
+        }
+        frozenThreads.delete(ticket.user_id);
+        await run('UPDATE threads SET is_frozen = 0, last_moderator_message_at = NULL, inactivity_warning_sent_at = NULL WHERE user_id = ?', [ticket.user_id]);
+        await message.channel.send('The auto-close timer has been unfrozen. The timer will start when a mod sends a message.').catch(() => null);
+        return;
+    }
+
+    const closeMatch = trimmed.match(/^!close(?:\s+([\s\S]*))?$/i);
     if (closeMatch) {
         if (!message.member?.permissions.has('MANAGE_THREADS')) {
             return message.reply('You need the Manage Threads permission to close a support ticket.');
