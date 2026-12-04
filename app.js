@@ -5,18 +5,21 @@ const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
 
 const THEME = '#16C9E8';
-const LOG_CHANNEL_ID = '1572640189489348699';
+const THREAD_LOGS_CHANNEL_ID = (process.env.THREAD_LOGS_CHANNEL_ID || process.env.LOG_CHANNEL_ID || '1572640189489348699').trim();
 const INITIAL_TICKET_ID = 54367;
 const WARNING_DELAY = 5 * 60 * 1000;
 const CLOSE_DELAY = 10 * 60 * 1000;
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'modmail.db');
+
 const client = new Client({
     intents: [Intents.FLAGS.GUILDS, Intents.FLAGS.GUILD_MEMBERS, Intents.FLAGS.GUILD_MESSAGES, Intents.FLAGS.DIRECT_MESSAGES],
     partials: ['CHANNEL', 'MESSAGE']
 });
-const db = new sqlite3.Database(path.join(__dirname, 'modmail.db'));
+const db = new sqlite3.Database(DB_PATH);
 const webhookParts = process.env.WELCOME_WEBHOOK_URL?.match(/\/webhooks\/(\d+)\/([^/]+)/);
 const welcomeWebhook = webhookParts ? new WebhookClient({ id: webhookParts[1], token: webhookParts[2] }) : null;
 const inactivityTimers = new Map();
+const closingTickets = new Set();
 
 const products = {
     'terminal-lite-messenger': { label: 'Terminal Lite Messenger', channelId: '1272106705437589607' },
@@ -55,6 +58,36 @@ async function migrateDatabase() {
     await run('CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
 }
 
+function parseIdList(raw) {
+    return String(raw || '')
+        .split(',')
+        .map(id => id.trim())
+        .filter(id => /^\d+$/.test(id));
+}
+
+function getSupportNotificationConfig() {
+    const roleIds = parseIdList(process.env.SUPPORT_ROLE_ID);
+    const userIds = parseIdList(process.env.SUPPORT_USER_ID);
+    const mentions = [
+        ...roleIds.map(id => `<@&${id}>`),
+        ...userIds.map(id => `<@${id}>`)
+    ].join(' ');
+    return { roleIds, userIds, mentions };
+}
+
+function formatDateTime(timestamp) {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+        day: '2-digit',
+        month: 'long',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: true
+    }).formatToParts(new Date(timestamp));
+    const map = Object.fromEntries(parts.map(part => [part.type, part.value]));
+    return `${map.day} ${map.month} ${map.year}, ${map.hour}:${map.minute} ${String(map.dayPeriod || '').toUpperCase()}`.trim();
+}
+
 function supportEmbed(title, description, color = THEME) {
     return new MessageEmbed().setTitle(title).setDescription(description).setColor(color).setTimestamp();
 }
@@ -74,15 +107,62 @@ function ticketMenu() {
     );
 }
 
-async function logActivity(type, details = {}, color = THEME) {
+async function fetchThreadLogsChannel() {
+    if (!THREAD_LOGS_CHANNEL_ID) return null;
+    const channel = await client.channels.fetch(THREAD_LOGS_CHANNEL_ID).catch(() => null);
+    if (!channel?.send) throw new Error('thread-logs channel is unavailable');
+    return channel;
+}
+
+async function logTicketOpened({ ticketId, userId, threadId, categoryLabel, openedAt }) {
     try {
-        const channel = await client.channels.fetch(LOG_CHANNEL_ID);
-        if (!channel?.send) throw new Error('Logging channel is unavailable');
-        const fields = Object.entries(details).filter(([, value]) => value !== undefined && value !== null)
-            .map(([name, value]) => ({ name, value: String(value).slice(0, 1024), inline: false }));
-        await channel.send({ embeds: [new MessageEmbed().setColor(color).setTitle(`Terminal Support • ${type}`).addFields(fields).setTimestamp()] });
+        const channel = await fetchThreadLogsChannel();
+        if (!channel) return;
+        const embed = new MessageEmbed()
+            .setColor(THEME)
+            .setTitle('🎫 Ticket Opened')
+            .addFields(
+                { name: 'Ticket ID', value: `\`${ticketId}\``, inline: true },
+                { name: 'Opened By', value: `<@${userId}>`, inline: true },
+                { name: 'Thread', value: `<#${threadId}>`, inline: true },
+                { name: 'Category', value: categoryLabel, inline: true },
+                { name: 'Opened At', value: formatDateTime(openedAt), inline: true }
+            )
+            .setTimestamp(openedAt);
+        const { roleIds, userIds, mentions } = getSupportNotificationConfig();
+        await channel.send({
+            ...(mentions ? { content: `Notification: ${mentions}` } : {}),
+            embeds: [embed],
+            allowedMentions: mentions ? { roles: roleIds, users: userIds } : { parse: [] }
+        });
     } catch (error) {
-        console.error(`[Activity log] ${type}:`, error.message);
+        console.error('[thread-logs] Ticket Opened log failed:', error.message);
+    }
+}
+
+async function logTicketClosed({ ticketId, threadId, categoryLabel, createdByUserId, closedByMention, closedAt, reason }) {
+    try {
+        const channel = await fetchThreadLogsChannel();
+        if (!channel) return;
+        const embed = new MessageEmbed()
+            .setColor(THEME)
+            .setTitle('🔒 Ticket Closed')
+            .addFields(
+                { name: 'Ticket ID', value: `\`${ticketId}\``, inline: true },
+                { name: 'Thread', value: threadId ? `<#${threadId}>` : 'Unavailable', inline: true },
+                { name: 'Category', value: categoryLabel, inline: true },
+                { name: 'Created By', value: `<@${createdByUserId}>`, inline: true },
+                { name: 'Closed By', value: closedByMention, inline: true },
+                { name: 'Closed At', value: formatDateTime(closedAt), inline: true },
+                { name: 'Closing Reason', value: String(reason || 'No reason provided').slice(0, 1024), inline: false }
+            )
+            .setTimestamp(closedAt);
+        await channel.send({
+            embeds: [embed],
+            allowedMentions: { parse: [] }
+        });
+    } catch (error) {
+        console.error('[thread-logs] Ticket Closed log failed:', error.message);
     }
 }
 
@@ -95,35 +175,135 @@ function clearInactivityTimer(ticketId) {
     }
 }
 
-async function closeTicket(ticket, reason, closedBy = 'System') {
-    clearInactivityTimer(ticket.ticket_id);
-    const current = await get('SELECT * FROM threads WHERE user_id = ?', [ticket.user_id]);
-    if (!current || current.status !== 'open') return;
-    const thread = await client.channels.fetch(current.thread_channel_id).catch(() => null);
-    const now = Date.now();
-    await run('UPDATE threads SET status = ?, closed_at = ?, closure_reason = ?, closed_by = ? WHERE user_id = ?',
-        ['closed', now, reason, closedBy, current.user_id]);
-    const user = await client.users.fetch(current.user_id).catch(() => null);
-    if (user) {
-        const title = reason === 'inactivity' ? 'Ticket Closed – Inactivity' : 'Support ticket closed';
-        const description = reason === 'inactivity'
-            ? "This support ticket has been automatically closed because we didn't receive a response within the requested time.\n\nYou're always welcome to create a new support ticket if you need further assistance."
-            : `Your ticket **#${current.ticket_id}** has been closed.\n\nReason: ${reason}`;
-        await user.send({ embeds: [supportEmbed(title, description, reason === 'inactivity' ? '#5B6B7A' : THEME)] }).catch(error => logActivity('DM error', { ticket: current.ticket_id, error: error.message }, '#E74C3C'));
+function isPermissionError(error) {
+    return error?.code === 50013 || /Missing Permissions/i.test(error?.message || '');
+}
+
+async function archiveAndLockThread(thread, auditReason) {
+    if (!thread || typeof thread.isThread !== 'function' || !thread.isThread()) {
+        throw new Error('Associated Discord thread is unavailable');
     }
-    if (thread) {
-        try {
-            const { handleThreadClose } = require('./transcriptManager');
-            await handleThreadClose(thread, current, { reason, closedBy, closedAt: now, ticketOwner: user });
-            await thread.setArchived(true, `Terminal support ticket closed: ${reason}`);
-        } catch (error) {
-            await logActivity('Ticket closure error', { ticket: current.ticket_id, error: error.message }, '#E74C3C');
+    if (!thread.joined && thread.joinable) {
+        await thread.join().catch(() => null);
+    }
+    if (thread.archived) {
+        if (!thread.locked && thread.manageable) {
+            try {
+                await thread.setArchived(false, auditReason);
+                const locked = await thread.edit({ locked: true, archived: true }, auditReason);
+                if (locked?.archived) return locked;
+            } catch (error) {
+                if (!isPermissionError(error)) throw error;
+                console.warn('Could not lock already-archived thread:', error.message);
+                const rearchived = await thread.setArchived(true, auditReason).catch(() => thread);
+                if (rearchived?.archived) return rearchived;
+            }
         }
+        return thread;
     }
-    await logActivity(reason === 'inactivity' ? 'Automatic ticket closure' : 'Manual ticket closure', {
-        ticket: current.ticket_id, product: products[current.category]?.label || current.category,
-        user: user ? `${user.tag} (${user.id})` : current.user_id, closedBy, reason
-    }, reason === 'inactivity' ? '#5B6B7A' : '#16C9E8');
+
+    let updated = null;
+    if (thread.manageable !== false) {
+        try {
+            updated = await thread.edit({ locked: true, archived: true }, auditReason);
+        } catch (error) {
+            if (!isPermissionError(error)) throw error;
+            console.warn('Missing MANAGE_THREADS to lock thread; archiving without lock:', error.message);
+            updated = await thread.setArchived(true, auditReason);
+        }
+    } else {
+        updated = await thread.setArchived(true, auditReason);
+    }
+
+    if (!updated?.archived) {
+        throw new Error('Discord thread was not archived');
+    }
+    return updated;
+}
+
+async function closeTicket(ticket, reasonInput, options = {}) {
+    if (!ticket?.user_id) return { closed: false, error: 'Invalid ticket record' };
+    if (closingTickets.has(ticket.user_id)) return { closed: false, alreadyClosing: true };
+
+    closingTickets.add(ticket.user_id);
+    let current = null;
+    try {
+        clearInactivityTimer(ticket.ticket_id);
+        current = await get('SELECT * FROM threads WHERE user_id = ?', [ticket.user_id]);
+        if (!current || current.status !== 'open') {
+            return { closed: false, alreadyClosed: true };
+        }
+
+        const thread = options.thread || (current.thread_channel_id
+            ? await client.channels.fetch(current.thread_channel_id).catch(() => null)
+            : null);
+        if (!thread || typeof thread.isThread !== 'function' || !thread.isThread()) {
+            throw new Error('Associated Discord thread could not be found');
+        }
+
+        const isInactivity = Boolean(options.isInactivity || reasonInput === 'inactivity');
+        const reason = isInactivity
+            ? 'Closed due to inactivity'
+            : (String(reasonInput || '').trim() || 'No reason provided');
+        const closedByUserId = options.closedByUserId || null;
+        const closedByMention = closedByUserId
+            ? `<@${closedByUserId}>`
+            : (client.user?.id ? `<@${client.user.id}>` : 'System');
+        const closedByDb = closedByUserId || 'System';
+        const ticketId = current.ticket_id || thread.name || current.thread_channel_id;
+        const categoryLabel = products[current.category]?.label || current.category || 'Others';
+        const now = Date.now();
+
+        const user = await client.users.fetch(current.user_id).catch(() => null);
+        const { prepareTranscript, uploadTranscript } = require('./transcriptManager');
+        const transcriptContent = await prepareTranscript(thread, { ...current, ticket_id: ticketId });
+
+        await archiveAndLockThread(thread, `Terminal support ticket closed: ${reason}`.slice(0, 512));
+
+        const updateResult = await run(
+            "UPDATE threads SET status = ?, closed_at = ?, closure_reason = ?, closed_by = ? WHERE user_id = ? AND status = 'open'",
+            ['closed', now, reason, closedByDb, current.user_id]
+        );
+        if (updateResult.changes !== 1) {
+            return { closed: false, alreadyClosed: true };
+        }
+
+        await uploadTranscript(
+            thread,
+            { ...current, ticket_id: ticketId },
+            { reason, closedBy: closedByMention, closedAt: now, ticketOwner: user },
+            transcriptContent
+        ).catch(error => console.error(`Transcript upload failed for ticket ${ticketId}:`, error));
+
+        if (user) {
+            const title = isInactivity ? 'Ticket Closed – Inactivity' : 'Support ticket closed';
+            const description = isInactivity
+                ? "This support ticket has been automatically closed because we didn't receive a response within the requested time.\n\nYou're always welcome to create a new support ticket if you need further assistance."
+                : `Your ticket **#${ticketId}** has been closed.\n\nReason: ${reason}`;
+            await user.send({ embeds: [supportEmbed(title, description, isInactivity ? '#5B6B7A' : THEME)] })
+                .catch(error => console.error(`Could not DM user ${current.user_id} on ticket close:`, error.message));
+        }
+
+        await logTicketClosed({
+            ticketId,
+            threadId: thread.id,
+            categoryLabel,
+            createdByUserId: current.user_id,
+            closedByMention,
+            closedAt: now,
+            reason
+        });
+
+        return { closed: true, ticketId, threadId: thread.id };
+    } catch (error) {
+        if (current?.status === 'open' && current.last_moderator_message_at) {
+            scheduleInactivity(current);
+        }
+        console.error(`Failed to close ticket ${current?.ticket_id || ticket.user_id}:`, error);
+        return { closed: false, error: error.message };
+    } finally {
+        closingTickets.delete(ticket.user_id);
+    }
 }
 
 function scheduleInactivity(ticket, lastModeratorMessageAt = ticket.last_moderator_message_at) {
@@ -138,12 +318,11 @@ function scheduleInactivity(ticket, lastModeratorMessageAt = ticket.last_moderat
         const user = await client.users.fetch(ticket.user_id).catch(() => null);
         if (user) await user.send({ embeds: [supportEmbed('Ticket Inactivity Warning', "We haven't received a response from you yet.\n\nPlease reply within the next **5 minutes**, or this support ticket will automatically close due to inactivity.", '#5B6B7A')] }).catch(() => null);
         await run('UPDATE threads SET inactivity_warning_sent_at = ? WHERE user_id = ?', [Date.now(), ticket.user_id]);
-        await logActivity('Inactivity warning', { ticket: current.ticket_id, user: ticket.user_id });
     }, warningDelay);
     const close = setTimeout(async () => {
         const current = await get('SELECT * FROM threads WHERE user_id = ?', [ticket.user_id]);
         if (!current || current.status !== 'open' || Number(current.last_moderator_message_at) !== Number(lastModeratorMessageAt)) return;
-        await closeTicket(current, 'inactivity', 'System').catch(error => console.error('Auto-close failed:', error));
+        await closeTicket(current, 'inactivity', { isInactivity: true }).catch(error => console.error('Auto-close failed:', error));
     }, closeDelay);
     inactivityTimers.set(ticket.ticket_id, { warning, close });
 }
@@ -151,6 +330,10 @@ function scheduleInactivity(ticket, lastModeratorMessageAt = ticket.last_moderat
 async function allocateTicket(userId, productKey, initialMessage) {
     await run('BEGIN IMMEDIATE TRANSACTION');
     try {
+        const existing = await get('SELECT status FROM threads WHERE user_id = ?', [userId]);
+        if (!existing || existing.status !== 'awaiting-product') {
+            throw new Error('Ticket is not awaiting product selection');
+        }
         const setting = await get("SELECT value FROM bot_settings WHERE key = 'last_ticket_id'");
         let candidate = setting ? Number(setting.value) + 15 + Math.floor(Math.random() * 41) : INITIAL_TICKET_ID;
         let attempts = 0;
@@ -163,9 +346,11 @@ async function allocateTicket(userId, productKey, initialMessage) {
         const ticketId = String(candidate).padStart(5, '0');
         const now = Date.now();
         await run("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('last_ticket_id', ?)", [ticketId]);
-        await run(`UPDATE threads SET ticket_id = ?, status = ?, category = ?, initial_message = ?, created_at = ?,
-            thread_channel_id = NULL, closed_at = NULL, closure_reason = NULL, closed_by = NULL, last_moderator_message_at = NULL, inactivity_warning_sent_at = NULL, last_interaction_time = ? WHERE user_id = ?`,
+        const updated = await run(`UPDATE threads SET ticket_id = ?, status = ?, category = ?, initial_message = ?, created_at = ?,
+            thread_channel_id = NULL, closed_at = NULL, closure_reason = NULL, closed_by = NULL, last_moderator_message_at = NULL, inactivity_warning_sent_at = NULL, last_interaction_time = ?
+            WHERE user_id = ? AND status = 'awaiting-product'`,
             [ticketId, 'creating', productKey, initialMessage, now, now, userId]);
+        if (updated.changes !== 1) throw new Error('Ticket state changed concurrently');
         await run('COMMIT');
         return { ticketId, createdAt: now };
     } catch (error) {
@@ -180,7 +365,6 @@ client.once('ready', async () => {
     await migrateDatabase();
     const openTickets = await all("SELECT * FROM threads WHERE status = 'open' AND last_moderator_message_at IS NOT NULL");
     for (const ticket of openTickets) scheduleInactivity(ticket);
-    await logActivity('Bot startup', { restoredInactivityTimers: openTickets.length, bot: client.user.tag });
 });
 
 client.on('guildMemberAdd', async member => {
@@ -188,7 +372,7 @@ client.on('guildMemberAdd', async member => {
     const embed = new MessageEmbed().setColor(THEME).setTitle('Welcome to Terminal')
         .setDescription(`╭─ **Welcome, ${member}!**\n│ Your username: \`${member.user.username}\`\n╰─ We are glad you are here. Explore the community and reach out whenever you need support.`)
         .setThumbnail(member.user.displayAvatarURL({ dynamic: true })).setFooter('Terminal Community').setTimestamp();
-    await welcomeWebhook.send({ embeds: [embed] }).catch(error => logActivity('Welcome webhook error', { user: member.user.id, error: error.message }, '#E74C3C'));
+    await welcomeWebhook.send({ embeds: [embed] }).catch(error => console.error('Welcome webhook error:', error.message));
 });
 
 client.on('messageCreate', async message => {
@@ -202,7 +386,6 @@ client.on('messageCreate', async message => {
                 clearInactivityTimer(ticket.ticket_id);
                 await run('UPDATE threads SET last_interaction_time = ?, last_moderator_message_at = NULL, inactivity_warning_sent_at = NULL WHERE user_id = ?', [Date.now(), ticket.user_id]);
                 await thread.send({ embeds: [userMessageEmbed(message.author, message.content)] });
-                await logActivity('User reply', { ticket: ticket.ticket_id, user: `${message.author.tag} (${message.author.id})`, product: products[ticket.category]?.label });
                 return;
             }
             await run('UPDATE threads SET status = ? WHERE user_id = ?', ['closed', ticket.user_id]);
@@ -212,23 +395,36 @@ client.on('messageCreate', async message => {
         await message.author.send({ embeds: [supportEmbed('Terminal Support', 'Thanks for contacting Terminal. Choose the product your request is about, then our team will create a private support ticket.')], components: [ticketMenu()] });
         return;
     }
+
     if (!message.channel.isThread()) return;
-    const ticket = await get("SELECT * FROM threads WHERE thread_channel_id = ? AND status = 'open'", [message.channel.id]).catch(() => null);
-    if (!ticket) return;
-    if (message.content.startsWith('!close')) {
-        if (!message.member?.permissions.has('MANAGE_THREADS')) return message.reply('You need the Manage Threads permission to close a support ticket.');
-        const reason = message.content.slice('!close'.length).trim() || 'Manually closed';
-        await closeTicket(ticket, reason, `${message.author.tag} (${message.author.id})`);
+    const ticket = await get('SELECT * FROM threads WHERE thread_channel_id = ?', [message.channel.id]).catch(() => null);
+    if (!ticket || ticket.status !== 'open') return;
+
+    const closeMatch = message.content.trim().match(/^!close(?:\s+([\s\S]*))?$/i);
+    if (closeMatch) {
+        if (!message.member?.permissions.has('MANAGE_THREADS')) {
+            return message.reply('You need the Manage Threads permission to close a support ticket.');
+        }
+        const reason = (closeMatch[1] || '').trim() || 'No reason provided';
+        const result = await closeTicket(ticket, reason, {
+            closedByUserId: message.author.id,
+            thread: message.channel,
+            isInactivity: false
+        });
+        if (!result.closed && result.error) {
+            await message.reply(`Could not close this ticket: ${result.error}`).catch(() => null);
+        }
         return;
     }
+
     if (message.content.startsWith('!')) return;
     const user = await client.users.fetch(ticket.user_id).catch(() => null);
     if (!user) return;
-    await user.send({ embeds: [supportEmbed('Support Team', message.content || '*No text content*').setAuthor('Support Team')] }).catch(error => logActivity('Message synchronization error', { ticket: ticket.ticket_id, error: error.message }, '#E74C3C'));
+    await user.send({ embeds: [supportEmbed('Support Team', message.content || '*No text content*').setAuthor('Support Team')] })
+        .catch(error => console.error(`Message synchronization error for ticket ${ticket.ticket_id}:`, error.message));
     const now = Date.now();
     await run('UPDATE threads SET last_moderator_message_at = ?, inactivity_warning_sent_at = NULL, last_interaction_time = ? WHERE user_id = ?', [now, now, ticket.user_id]);
     scheduleInactivity({ ...ticket, last_moderator_message_at: now });
-    await logActivity('Moderator reply', { ticket: ticket.ticket_id, moderator: `${message.author.tag} (${message.author.id})`, product: products[ticket.category]?.label });
 });
 
 client.on('interactionCreate', async interaction => {
@@ -242,7 +438,6 @@ client.on('interactionCreate', async interaction => {
     await interaction.deferUpdate();
     try {
         const allocation = await allocateTicket(interaction.user.id, productKey, ticket.initial_message);
-        await logActivity('Product selected', { ticket: allocation.ticketId, product: product.label, user: `${interaction.user.tag} (${interaction.user.id})` });
         const parent = await client.channels.fetch(product.channelId);
         if (!parent?.threads) throw new Error('The configured product channel does not support threads');
         const thread = await parent.threads.create({ name: allocation.ticketId, autoArchiveDuration: 1440, reason: `Terminal support ticket #${allocation.ticketId}` });
@@ -252,14 +447,44 @@ client.on('interactionCreate', async interaction => {
             supportEmbed('Support ticket created', `Your request for **${product.label}** is now open.\n\nTicket ID: \`${allocation.ticketId}\``),
             supportEmbed('Conversation instructions', 'Reply in this DM to continue the conversation. Our support team will respond here shortly.', '#5B6B7A')
         ], components: [] });
-        await logActivity('Ticket created', { ticket: allocation.ticketId, product: product.label, user: `${interaction.user.tag} (${interaction.user.id})`, thread: `<#${thread.id}>` });
+        await logTicketOpened({
+            ticketId: allocation.ticketId,
+            userId: interaction.user.id,
+            threadId: thread.id,
+            categoryLabel: product.label,
+            openedAt: allocation.createdAt
+        });
     } catch (error) {
-        await run('UPDATE threads SET status = ?, closure_reason = ? WHERE user_id = ?', ['closed', `Creation failed: ${error.message}`, interaction.user.id]).catch(() => null);
+        await run("UPDATE threads SET status = ?, closure_reason = ? WHERE user_id = ? AND status = 'creating'", ['closed', `Creation failed: ${error.message}`, interaction.user.id]).catch(() => null);
         await interaction.editReply({ content: 'The support ticket could not be created. Please send a new DM and try again.', embeds: [], components: [] });
-        await logActivity('Ticket creation error', { user: `${interaction.user.tag} (${interaction.user.id})`, product: product.label, error: error.message }, '#E74C3C');
+        console.error(`Ticket creation error for ${interaction.user.id}:`, error.message);
     }
 });
 
-process.on('SIGINT', async () => { await logActivity('Bot shutdown', { reason: 'SIGINT' }); client.destroy(); process.exit(0); });
-process.on('SIGTERM', async () => { await logActivity('Bot shutdown', { reason: 'SIGTERM' }); client.destroy(); process.exit(0); });
-client.login(process.env.TOKEN);
+function shutdown(signal) {
+    console.log(`Shutting down (${signal})`);
+    client.destroy();
+    process.exit(0);
+}
+
+if (require.main === module) {
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+    client.login(process.env.TOKEN);
+}
+
+module.exports = {
+    client,
+    db,
+    run,
+    get,
+    all,
+    migrateDatabase,
+    allocateTicket,
+    closeTicket,
+    archiveAndLockThread,
+    logTicketOpened,
+    logTicketClosed,
+    getSupportNotificationConfig,
+    formatDateTime
+};
