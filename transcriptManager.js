@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { MessageAttachment, MessageEmbed } = require('discord.js');
+const { parseModeratorBotIds, classifyTranscriptSender } = require('./moderatorAuth');
 
 const tempDir = path.join(__dirname, 'temp_transcripts');
 const productNames = {
@@ -27,14 +28,12 @@ function resolveTicketId(thread, ticket) {
     return ticket?.ticket_id || thread?.name || ticket?.thread_channel_id || 'Unknown';
 }
 
-function buildTranscript(thread, messages, ticket) {
+function buildTranscript(thread, messages, ticket, moderatorBotIds = parseModeratorBotIds(process.env.MODERATOR_BOT_IDS)) {
     const ticketId = resolveTicketId(thread, ticket);
     const lines = ['TERMINAL SUPPORT TICKET', `Ticket ID: ${ticketId}`, `Thread: ${thread.name}`, `Product: ${productNames[ticket?.category] || 'Others'}`, ''];
     for (const message of messages) {
         const time = message.createdAt.toISOString().slice(11, 19);
-        const embeddedAuthor = message.embeds[0]?.author?.name;
-        const sender = message.author.id === ticket?.user_id || (message.author.bot && embeddedAuthor) ? 'User' : (message.author.bot ? 'Bot' : 'MOD');
-        const authorName = sender === 'User' && embeddedAuthor ? embeddedAuthor : message.author.username;
+        const { sender, authorName } = classifyTranscriptSender(message, ticket, moderatorBotIds);
         const content = message.content || message.embeds.map(embed => embed.description || embed.title || '').filter(Boolean).join('\n') || '*No text content*';
         lines.push(`[${time}] [${sender}]`);
         lines.push(`Author: ${authorName}`);

@@ -1,0 +1,78 @@
+'use strict';
+
+// Least-privilege authorization for an allowlisted moderator bot (e.g. Jewel).
+// Identity on the MODERATOR_BOT_IDS allowlist is the authorization for ticket
+// thread commands; the bot gets no access outside guild ticket threads, and
+// an unset/empty allowlist means no bot moderator at all.
+
+const MODERATOR_COMMANDS = ['modmailhelp', 'freeze', 'unfreeze', 'close', 'ban', 'unban'];
+
+function parseModeratorBotIds(raw) {
+    return String(raw || '')
+        .split(',')
+        .map(id => id.trim())
+        .filter(id => /^\d+$/.test(id));
+}
+
+function isModeratorBot(author, moderatorBotIds) {
+    if (!author?.bot || !author.id) return false;
+    return (moderatorBotIds || []).includes(String(author.id));
+}
+
+// Gate for the message handler. Humans keep the existing flow everywhere.
+// Bots are ignored, except an allowlisted moderator bot in a guild thread
+// channel (ticket lookup in the handler must still pass before any reply
+// or command runs).
+function shouldProcessMessage({ author, inGuild, isThread, moderatorBotIds }) {
+    if (!author?.bot) return true;
+    if (!isModeratorBot(author, moderatorBotIds)) return false;
+    return Boolean(inGuild && isThread);
+}
+
+function isAllowedModeratorCommand(command) {
+    return MODERATOR_COMMANDS.includes(String(command || '').toLowerCase());
+}
+
+// Command authorization inside a ticket thread. Humans still need the
+// Manage Threads permission, unchanged. An allowlisted moderator bot is
+// authorized by allowlist identity alone, for the listed commands only.
+function canRunModeratorCommand({ author, hasManageThreads, moderatorBotIds, command }) {
+    if (command !== undefined && !isAllowedModeratorCommand(command)) return false;
+    if (isModeratorBot(author, moderatorBotIds)) return true;
+    if (author?.bot) return false;
+    return Boolean(hasManageThreads);
+}
+
+// A moderator bot's first reply must never become the assigned moderator:
+// keep the existing human assignee, or null when nobody is assigned yet.
+function nextAssignedModId(ticket, author, moderatorBotIds) {
+    if (ticket?.assigned_mod_id) return ticket.assigned_mod_id;
+    if (isModeratorBot(author, moderatorBotIds)) return null;
+    return author?.id || null;
+}
+
+// Transcript classification. An allowlisted moderator bot is MOD under its
+// own name; Modmail's embeds relaying the ticket user stay User; any other
+// bot stays Bot.
+function classifyTranscriptSender(message, ticket, moderatorBotIds) {
+    const embeddedAuthor = message.embeds?.[0]?.author?.name;
+    if (isModeratorBot(message.author, moderatorBotIds)) {
+        return { sender: 'MOD', authorName: message.author.username };
+    }
+    const sender = message.author.id === ticket?.user_id || (message.author.bot && embeddedAuthor)
+        ? 'User'
+        : (message.author.bot ? 'Bot' : 'MOD');
+    const authorName = sender === 'User' && embeddedAuthor ? embeddedAuthor : message.author.username;
+    return { sender, authorName };
+}
+
+module.exports = {
+    MODERATOR_COMMANDS,
+    parseModeratorBotIds,
+    isModeratorBot,
+    shouldProcessMessage,
+    isAllowedModeratorCommand,
+    canRunModeratorCommand,
+    nextAssignedModId,
+    classifyTranscriptSender
+};
