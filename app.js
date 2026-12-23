@@ -3,6 +3,17 @@ require('dotenv').config({ path: `${__dirname}/.env` });
 const { Client, Intents, MessageActionRow, MessageSelectMenu, MessageEmbed, WebhookClient } = require('discord.js');
 const sqlite3 = require('sqlite3').verbose();
 const path = require('path');
+const {
+    parseModeratorBotIds,
+    isModeratorBot,
+    shouldProcessMessage,
+    canRunModeratorCommand,
+    nextAssignedModId
+} = require('./moderatorAuth');
+
+// Allowlisted moderator bots (e.g. Jewel) may reply and run ticket commands
+// inside guild ticket threads only. Unset/empty means no bot moderator.
+const MODERATOR_BOT_IDS = parseModeratorBotIds(process.env.MODERATOR_BOT_IDS);
 
 const THEME = '#16C9E8';
 const THREAD_LOGS_CHANNEL_ID = (process.env.THREAD_LOGS_CHANNEL_ID || process.env.LOG_CHANNEL_ID || '1572640189489348699').trim();
@@ -336,8 +347,32 @@ client.on('guildMemberAdd', async member => {
     await welcomeWebhook.send({ embeds: [embed] }).catch(error => console.error('Welcome webhook error:', error.message));
 });
 
+async function sendModmailHelp(message) {
+    const helpEmbed = new MessageEmbed()
+        .setTitle('Bot Command Guide')
+        .setDescription('Here are the available commands for interacting with the support bot.')
+        .setColor(THEME)
+        .addFields(
+            { name: '!modmailhelp', value: 'Displays this help message and the available commands.' },
+            { name: '!ban [reason]', value: 'Bans the ticket user from the bot for 10 days. Run inside a ticket thread.' },
+            { name: '!unban', value: 'Unbans the user and closes/deletes the ticket thread.' },
+            { name: '!close [reason]', value: 'Closes and deletes the current ticket thread with an optional reason.' },
+            { name: '!freeze', value: 'Pauses the automatic inactivity closure timer for this thread.' },
+            { name: '!unfreeze', value: 'Resumes the automatic inactivity closure timer for this thread.' }
+        )
+        .setFooter(`Requested by ${message.author.tag}`, message.author.displayAvatarURL({ dynamic: true }))
+        .setTimestamp();
+    await message.channel.send({ embeds: [helpEmbed] }).catch(error => console.error('Failed to send !modmailhelp:', error.message));
+}
+
 client.on('messageCreate', async message => {
-    if (message.author.bot) return;
+    const isModBot = isModeratorBot(message.author, MODERATOR_BOT_IDS);
+    if (!shouldProcessMessage({
+        author: message.author,
+        inGuild: Boolean(message.guild),
+        isThread: Boolean(message.channel?.isThread?.()),
+        moderatorBotIds: MODERATOR_BOT_IDS
+    })) return;
     if (!message.guild) {
         let ticket = await get('SELECT * FROM threads WHERE user_id = ?', [message.author.id]).catch(error => { console.error(error); return null; });
         if (ticket?.status === 'blocked') {
@@ -368,22 +403,8 @@ client.on('messageCreate', async message => {
     }
 
     const trimmed = message.content.trim();
-    if (/^!modmailhelp(?:\s|$)/i.test(trimmed)) {
-        const helpEmbed = new MessageEmbed()
-            .setTitle('Bot Command Guide')
-            .setDescription('Here are the available commands for interacting with the support bot.')
-            .setColor(THEME)
-            .addFields(
-                { name: '!modmailhelp', value: 'Displays this help message and the available commands.' },
-                { name: '!ban [reason]', value: 'Bans the ticket user from the bot for 10 days. Run inside a ticket thread.' },
-                { name: '!unban', value: 'Unbans the user and closes/deletes the ticket thread.' },
-                { name: '!close [reason]', value: 'Closes and deletes the current ticket thread with an optional reason.' },
-                { name: '!freeze', value: 'Pauses the automatic inactivity closure timer for this thread.' },
-                { name: '!unfreeze', value: 'Resumes the automatic inactivity closure timer for this thread.' }
-            )
-            .setFooter(`Requested by ${message.author.tag}`, message.author.displayAvatarURL({ dynamic: true }))
-            .setTimestamp();
-        await message.channel.send({ embeds: [helpEmbed] }).catch(error => console.error('Failed to send !modmailhelp:', error.message));
+    if (!isModBot && /^!modmailhelp(?:\s|$)/i.test(trimmed)) {
+        await sendModmailHelp(message);
         return;
     }
 
@@ -391,9 +412,21 @@ client.on('messageCreate', async message => {
     const ticket = await get('SELECT * FROM threads WHERE thread_channel_id = ?', [message.channel.id]).catch(() => null);
     if (!ticket) return;
 
+    const canRunCommand = command => canRunModeratorCommand({
+        author: message.author,
+        hasManageThreads: Boolean(message.member?.permissions.has('MANAGE_THREADS')),
+        moderatorBotIds: MODERATOR_BOT_IDS,
+        command
+    });
+
+    if (isModBot && /^!modmailhelp(?:\s|$)/i.test(trimmed)) {
+        await sendModmailHelp(message);
+        return;
+    }
+
     const banMatch = trimmed.match(/^!ban(?:\s+([\s\S]*))?$/i);
     if (banMatch && (ticket.status === 'open' || ticket.status === 'blocked')) {
-        if (!message.member?.permissions.has('MANAGE_THREADS')) {
+        if (!canRunCommand('ban')) {
             return message.reply('You need the Manage Threads permission to ban a user.');
         }
         if (ticket.status === 'blocked') {
@@ -427,7 +460,7 @@ client.on('messageCreate', async message => {
     }
 
     if (/^!unban(?:\s|$)/i.test(trimmed)) {
-        if (!message.member?.permissions.has('MANAGE_THREADS')) {
+        if (!canRunCommand('unban')) {
             return message.reply('You need the Manage Threads permission to unban a user.');
         }
         if (ticket.status !== 'blocked') {
@@ -487,7 +520,7 @@ client.on('messageCreate', async message => {
     if (ticket.status !== 'open') return;
 
     if (/^!freeze(?:\s|$)/i.test(trimmed)) {
-        if (!message.member?.permissions.has('MANAGE_THREADS')) {
+        if (!canRunCommand('freeze')) {
             return message.reply('You need the Manage Threads permission to freeze a ticket.');
         }
         if (frozenThreads.has(ticket.user_id) || ticket.is_frozen) {
@@ -501,7 +534,7 @@ client.on('messageCreate', async message => {
     }
 
     if (/^!unfreeze(?:\s|$)/i.test(trimmed)) {
-        if (!message.member?.permissions.has('MANAGE_THREADS')) {
+        if (!canRunCommand('unfreeze')) {
             return message.reply('You need the Manage Threads permission to unfreeze a ticket.');
         }
         if (!frozenThreads.has(ticket.user_id) && !ticket.is_frozen) {
@@ -515,7 +548,7 @@ client.on('messageCreate', async message => {
 
     const closeMatch = trimmed.match(/^!close(?:\s+([\s\S]*))?$/i);
     if (closeMatch) {
-        if (!message.member?.permissions.has('MANAGE_THREADS')) {
+        if (!canRunCommand('close')) {
             return message.reply('You need the Manage Threads permission to close a support ticket.');
         }
         const reason = (closeMatch[1] || '').trim() || 'No reason provided';
@@ -536,7 +569,7 @@ client.on('messageCreate', async message => {
     await user.send({ embeds: [supportEmbed('Support Team', message.content || '*No text content*')] })
         .catch(error => console.error(`Message synchronization error for ticket ${ticket.ticket_id}:`, error.message));
     const now = Date.now();
-    const assignedModId = ticket.assigned_mod_id || message.author.id;
+    const assignedModId = nextAssignedModId(ticket, message.author, MODERATOR_BOT_IDS);
     await run(
         'UPDATE threads SET last_moderator_message_at = ?, inactivity_warning_sent_at = NULL, last_interaction_time = ?, assigned_mod_id = COALESCE(assigned_mod_id, ?) WHERE user_id = ?',
         [now, now, assignedModId, ticket.user_id]
