@@ -27,3 +27,9 @@ test('!d is an allowlisted moderator command and internal in transcripts', () =>
     const r = classifyTranscriptSender({ content: '!d', author: { id: '1', username: 'mod', bot: false }, embeds: [] }, { user_id: '2' }, []);
     assert.equal(r.sender, 'INTERNAL');
 });
+
+const { isBotAutoReply } = require('../moderatorAuth');
+test('Jewel mention auto-reply detected, normal replies pass', () => {
+    assert.equal(isBotAutoReply('Hey! Mention me with a question, or use `/ask <your question>`.'), true);
+    assert.equal(isBotAutoReply('Hey! How can I help with your ticket?'), false);
+});

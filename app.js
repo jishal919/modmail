@@ -13,6 +13,7 @@ const {
     pingIdsForTicket,
     mentionedUserIds,
     containsPing,
+    isBotAutoReply,
     escalationTarget
 } = require('./moderatorAuth');
 
@@ -654,6 +655,10 @@ client.on('messageCreate', async message => {
     }
 
     if (message.content.startsWith('!')) return;
+    if (isModBot && isBotAutoReply(message.content)) {
+        await message.delete().catch(() => null);
+        return;
+    }
     if (containsPing(message.content)) {
         await message.reply({
             content: '🔒 **Not sent to the user** — this message contains a ping, so it stayed in this thread only. Remove the ping and resend if you want the user to see it, or use `!note` for staff-only messages.',

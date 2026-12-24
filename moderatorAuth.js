@@ -117,6 +117,12 @@ function containsPing(content) {
     return /<@[!&]?\d+>|@everyone\b|@here\b/.test(String(content || ''));
 }
 
+// Jewel's Wispbyte bot auto-replies to a bare mention; that canned reply
+// must never reach the ticket owner.
+function isBotAutoReply(content) {
+    return /^Hey! Mention me with a question, or use `\/ask/.test(String(content || '').trim());
+}
+
 // Who !escalate pings: the existing SUPPORT_ROLE_ID role(s).
 function escalationTarget(supportRoleIds) {
     return { userIds: [], roleIds: parseResponderIds((supportRoleIds || []).join(',')) };
@@ -136,5 +142,6 @@ module.exports = {
     pingIdsForTicket,
     mentionedUserIds,
     containsPing,
+    isBotAutoReply,
     escalationTarget
 };
