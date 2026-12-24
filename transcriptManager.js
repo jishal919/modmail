@@ -56,8 +56,6 @@ async function uploadTranscript(thread, ticket, closureInfo, transcriptContent) 
         fs.writeFileSync(filepath, transcriptContent, 'utf8');
         const parent = thread.parent || await thread.client.channels.fetch(thread.parentId);
         if (!parent?.send) throw new Error('Product logging channel is unavailable');
-        const guildId = thread.guildId || thread.guild?.id;
-        const threadUrl = guildId ? `https://discord.com/channels/${guildId}/${thread.id}` : `<#${thread.id}>`;
         const owner = closureInfo.ticketOwner;
         const createdAt = ticket?.created_at ? `<t:${Math.floor(Number(ticket.created_at) / 1000)}:F>` : 'Unknown';
         const closedAt = `<t:${Math.floor(Number(closureInfo.closedAt) / 1000)}:F>`;
@@ -68,13 +66,12 @@ async function uploadTranscript(thread, ticket, closureInfo, transcriptContent) 
             { name: 'Product', value: productNames[ticket?.category] || 'Others', inline: true },
             { name: 'Ticket Owner', value: owner ? `${owner.tag} (${owner.id})` : (ticket?.user_id ? `<@${ticket.user_id}>` : 'Unknown'), inline: false },
             { name: 'Discord Channel', value: `<#${thread.parentId}>`, inline: true },
-            { name: 'Thread', value: `[Open ticket thread](${threadUrl})`, inline: true },
             { name: 'Created At', value: createdAt, inline: true },
             { name: 'Closed At', value: closedAt, inline: true },
             { name: 'Closure Reason', value: reason, inline: true },
             { name: 'Closed By', value: closedBy, inline: true }
         ).setFooter('Full conversation logs are attached above.').setTimestamp();
-        await parent.send({ embeds: [logEmbed], files: [new MessageAttachment(filepath, filename)] });
+        return await parent.send({ embeds: [logEmbed], files: [new MessageAttachment(filepath, filename)] });
     } finally {
         if (fs.existsSync(filepath)) fs.unlinkSync(filepath);
     }

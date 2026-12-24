@@ -162,7 +162,7 @@ async function logTicketOpened({ ticketId, userId, threadId, categoryLabel, open
     }
 }
 
-async function logTicketClosed({ ticketId, categoryLabel, createdByUserId, closedByMention, closedAt, reason }) {
+async function logTicketClosed({ ticketId, categoryLabel, createdByUserId, closedByMention, closedAt, reason, logsUrl }) {
     try {
         const channel = await fetchThreadLogsChannel();
         if (!channel) return;
@@ -175,7 +175,8 @@ async function logTicketClosed({ ticketId, categoryLabel, createdByUserId, close
                 { name: 'Created By', value: `<@${createdByUserId}>`, inline: true },
                 { name: 'Closed By', value: closedByMention, inline: true },
                 { name: 'Closed At', value: formatDateTime(closedAt), inline: true },
-                { name: 'Closing Reason', value: String(reason || 'No reason provided').slice(0, 1024), inline: false }
+                { name: 'Closing Reason', value: String(reason || 'No reason provided').slice(0, 1024), inline: false },
+                ...(logsUrl ? [{ name: 'See Logs', value: `[View ticket logs](${logsUrl})`, inline: true }] : [])
             )
             .setTimestamp(closedAt);
         await channel.send({
@@ -184,6 +185,29 @@ async function logTicketClosed({ ticketId, categoryLabel, createdByUserId, close
         });
     } catch (error) {
         console.error('[thread-logs] Ticket Closed log failed:', error.message);
+    }
+}
+
+async function logTicketBanned({ ticketId, categoryLabel, userId, bannedByMention, threadId, reason, banExpiresAt }) {
+    try {
+        const channel = await fetchThreadLogsChannel();
+        if (!channel) return;
+        const embed = new MessageEmbed()
+            .setColor('#FF0000')
+            .setTitle('⛔ User Banned')
+            .addFields(
+                { name: 'Ticket ID', value: `\`${ticketId}\``, inline: true },
+                { name: 'Category', value: categoryLabel, inline: true },
+                { name: 'Banned User', value: `<@${userId}>`, inline: true },
+                { name: 'Banned By', value: bannedByMention, inline: true },
+                { name: 'Thread', value: `<#${threadId}>`, inline: true },
+                { name: 'Ban Expires', value: formatDateTime(banExpiresAt), inline: true },
+                { name: 'Reason', value: String(reason || 'No reason provided').slice(0, 1024), inline: false }
+            )
+            .setTimestamp();
+        await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    } catch (error) {
+        console.error('[thread-logs] User Banned log failed:', error.message);
     }
 }
 
@@ -250,12 +274,12 @@ async function closeTicket(ticket, reasonInput, options = {}) {
             return { closed: false, alreadyClosed: true };
         }
 
-        await uploadTranscript(
+        const logsMessage = await uploadTranscript(
             thread,
             { ...current, ticket_id: ticketId },
             { reason, closedBy: closedByMention, closedAt: now, ticketOwner: user },
             transcriptContent
-        ).catch(error => console.error(`Transcript upload failed for ticket ${ticketId}:`, error));
+        ).catch(error => { console.error(`Transcript upload failed for ticket ${ticketId}:`, error); return null; });
 
         if (user) {
             const title = isInactivity ? 'Ticket Closed – Inactivity' : 'Support ticket closed';
@@ -272,7 +296,8 @@ async function closeTicket(ticket, reasonInput, options = {}) {
             createdByUserId: current.user_id,
             closedByMention,
             closedAt: now,
-            reason
+            reason,
+            logsUrl: logsMessage?.url || null
         });
 
         return { closed: true, ticketId, threadId: thread.id };
@@ -472,6 +497,15 @@ client.on('messageCreate', async message => {
                 .setFooter(`You will be unblocked on ${unblockDate}`);
             await user.send({ embeds: [blockEmbed] }).catch(error => console.error('Could not DM banned user:', error.message));
         }
+        await logTicketBanned({
+            ticketId: ticket.ticket_id || message.channel.name || ticket.thread_channel_id,
+            categoryLabel: products[ticket.category]?.label || ticket.category || 'Others',
+            userId: ticket.user_id,
+            bannedByMention: `<@${message.author.id}>`,
+            threadId: message.channel.id,
+            reason,
+            banExpiresAt
+        });
         await message.channel.send('This user has been banned for 10 days.').catch(() => null);
         return;
     }
@@ -500,12 +534,12 @@ client.on('messageCreate', async message => {
                 "UPDATE threads SET status = 'closed', closed_at = ?, closure_reason = ?, closed_by = ?, assigned_mod_id = NULL, responder_ids = NULL, ban_expires_at = NULL WHERE user_id = ?",
                 [now, 'Ban lifted', message.author.id, ticket.user_id]
             );
-            await uploadTranscript(
+            const logsMessage = await uploadTranscript(
                 message.channel,
                 { ...ticket, ticket_id: ticketId },
                 { reason: 'Ban lifted', closedBy: closedByMention, closedAt: now, ticketOwner: user },
                 transcriptContent
-            ).catch(error => console.error(`Transcript upload failed for unban ticket ${ticketId}:`, error));
+            ).catch(error => { console.error(`Transcript upload failed for unban ticket ${ticketId}:`, error); return null; });
 
             if (user) {
                 const unbanEmbed = new MessageEmbed()
@@ -523,7 +557,8 @@ client.on('messageCreate', async message => {
                 createdByUserId: ticket.user_id,
                 closedByMention,
                 closedAt: now,
-                reason: 'Ban lifted'
+                reason: 'Ban lifted',
+                logsUrl: logsMessage?.url || null
             });
         } catch (error) {
             console.error(`Failed to unban/close ticket ${ticket.ticket_id || ticket.user_id}:`, error);
