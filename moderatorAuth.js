@@ -5,7 +5,7 @@
 // thread commands; the bot gets no access outside guild ticket threads, and
 // an unset/empty allowlist means no bot moderator at all.
 
-const MODERATOR_COMMANDS = ['modmailhelp', 'freeze', 'unfreeze', 'close', 'ban', 'unban', 'note', 'escalate'];
+const MODERATOR_COMMANDS = ['modmailhelp', 'freeze', 'unfreeze', 'close', 'ban', 'unban', 'note', 'escalate', 'd'];
 
 function parseModeratorBotIds(raw) {
     return String(raw || '')
@@ -57,7 +57,7 @@ function nextAssignedModId(ticket, author, moderatorBotIds) {
 function classifyTranscriptSender(message, ticket, moderatorBotIds) {
     const embeddedAuthor = message.embeds?.[0]?.author?.name;
     const embedTitle = message.embeds?.[0]?.title || '';
-    if (/^(?:📝 Internal note|🚨 Escalation)/.test(embedTitle) || /^!(?:note|escalate)(?:\s|$)/i.test(message.content || '')) {
+    if (/^(?:📝 Internal note|🚨 Escalation)/.test(embedTitle) || /^!(?:note|escalate|d)(?:\s|$)/i.test(message.content || '')) {
         return { sender: 'INTERNAL', authorName: embeddedAuthor || message.author.username };
     }
     if (isModeratorBot(message.author, moderatorBotIds)) {

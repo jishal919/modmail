@@ -20,3 +20,10 @@ test('plain messages pass through', () => {
     assert.equal(containsPing(''), false);
     assert.equal(containsPing(null), false);
 });
+
+const { MODERATOR_COMMANDS, classifyTranscriptSender } = require('../moderatorAuth');
+test('!d is an allowlisted moderator command and internal in transcripts', () => {
+    assert.ok(MODERATOR_COMMANDS.includes('d'));
+    const r = classifyTranscriptSender({ content: '!d', author: { id: '1', username: 'mod', bot: false }, embeds: [] }, { user_id: '2' }, []);
+    assert.equal(r.sender, 'INTERNAL');
+});
