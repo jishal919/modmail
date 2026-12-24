@@ -5,7 +5,7 @@
 // thread commands; the bot gets no access outside guild ticket threads, and
 // an unset/empty allowlist means no bot moderator at all.
 
-const MODERATOR_COMMANDS = ['modmailhelp', 'freeze', 'unfreeze', 'close', 'ban', 'unban'];
+const MODERATOR_COMMANDS = ['modmailhelp', 'freeze', 'unfreeze', 'close', 'ban', 'unban', 'note', 'escalate'];
 
 function parseModeratorBotIds(raw) {
     return String(raw || '')
@@ -56,6 +56,10 @@ function nextAssignedModId(ticket, author, moderatorBotIds) {
 // bot stays Bot.
 function classifyTranscriptSender(message, ticket, moderatorBotIds) {
     const embeddedAuthor = message.embeds?.[0]?.author?.name;
+    const embedTitle = message.embeds?.[0]?.title || '';
+    if (/^(?:📝 Internal note|🚨 Escalation)/.test(embedTitle) || /^!(?:note|escalate)(?:\s|$)/i.test(message.content || '')) {
+        return { sender: 'INTERNAL', authorName: embeddedAuthor || message.author.username };
+    }
     if (isModeratorBot(message.author, moderatorBotIds)) {
         return { sender: 'MOD', authorName: message.author.username };
     }
@@ -66,6 +70,55 @@ function classifyTranscriptSender(message, ticket, moderatorBotIds) {
     return { sender, authorName };
 }
 
+// Responder pings: everyone who has replied in the ticket thread (human mod
+// or allowlisted moderator bot such as Jewel) is pinged inside the thread
+// when the ticket owner sends a new message. Nobody is pinged before the
+// first reply; ticket creation only pings the support role in thread-logs.
+function parseResponderIds(raw) {
+    return [...new Set(String(raw || '')
+        .split(',')
+        .map(id => id.trim())
+        .filter(id => /^\d+$/.test(id)))];
+}
+
+function addResponderId(raw, authorId) {
+    const ids = parseResponderIds(raw);
+    const id = String(authorId || '').trim();
+    if (/^\d+$/.test(id) && !ids.includes(id)) ids.push(id);
+    return ids.join(',');
+}
+
+// Ping targets for a new ticket-owner message: all recorded responders,
+// plus the legacy assigned mod for tickets created before responder tracking.
+// The ticket owner is never pinged in their own thread.
+function pingIdsForTicket(ticket) {
+    const ids = parseResponderIds(ticket?.responder_ids);
+    const assigned = String(ticket?.assigned_mod_id || '').trim();
+    if (/^\d+$/.test(assigned) && !ids.includes(assigned)) ids.push(assigned);
+    return ids.filter(id => id !== String(ticket?.user_id || ''));
+}
+
+// Internal notes (!note / !escalate) stay in the ticket thread and are never
+// forwarded to the ticket creator. User pings written in a note are honoured,
+// except the ticket owner (never pinged into their own thread) and the note
+// author. Role/@everyone pings are never honoured from note text.
+function mentionedUserIds(text, { excludeIds = [] } = {}) {
+    const exclude = new Set(excludeIds.map(id => String(id)));
+    const ids = [];
+    for (const match of String(text || '').matchAll(/<@(\d+)>/g)) {
+        if (!exclude.has(match[1]) && !ids.includes(match[1])) ids.push(match[1]);
+    }
+    return ids;
+}
+
+// Who !escalate pings: the configured escalation user (the owner) when set,
+// otherwise the support role(s) from thread-logs notification config.
+function escalationTarget({ escalationUserId, supportRoleIds } = {}) {
+    const userId = String(escalationUserId || '').trim();
+    if (/^\d+$/.test(userId)) return { userIds: [userId], roleIds: [] };
+    return { userIds: [], roleIds: parseResponderIds((supportRoleIds || []).join(',')) };
+}
+
 module.exports = {
     MODERATOR_COMMANDS,
     parseModeratorBotIds,
@@ -74,5 +127,10 @@ module.exports = {
     isAllowedModeratorCommand,
     canRunModeratorCommand,
     nextAssignedModId,
-    classifyTranscriptSender
+    classifyTranscriptSender,
+    parseResponderIds,
+    addResponderId,
+    pingIdsForTicket,
+    mentionedUserIds,
+    escalationTarget
 };
