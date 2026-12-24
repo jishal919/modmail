@@ -632,8 +632,10 @@ client.on('messageCreate', async message => {
             return message.reply('This thread is not currently frozen.');
         }
         frozenThreads.delete(ticket.user_id);
-        await run('UPDATE threads SET is_frozen = 0, last_moderator_message_at = NULL, inactivity_warning_sent_at = NULL WHERE user_id = ?', [ticket.user_id]);
-        await message.channel.send('The auto-close timer has been unfrozen. The timer will start when a mod sends a message.').catch(() => null);
+        const unfrozenAt = Date.now();
+        await run('UPDATE threads SET is_frozen = 0, last_moderator_message_at = ?, inactivity_warning_sent_at = NULL WHERE user_id = ?', [unfrozenAt, ticket.user_id]);
+        scheduleInactivity({ ...ticket, is_frozen: 0, last_moderator_message_at: unfrozenAt });
+        await message.channel.send('The auto-close timer has been unfrozen and is now running. The user will be warned in 5 minutes and the ticket will auto-close in 10 minutes if they do not reply.').catch(() => null);
         return;
     }
 
