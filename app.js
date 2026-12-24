@@ -8,12 +8,19 @@ const {
     isModeratorBot,
     shouldProcessMessage,
     canRunModeratorCommand,
-    nextAssignedModId
+    nextAssignedModId,
+    addResponderId,
+    pingIdsForTicket,
+    mentionedUserIds,
+    escalationTarget
 } = require('./moderatorAuth');
 
 // Allowlisted moderator bots (e.g. Jewel) may reply and run ticket commands
 // inside guild ticket threads only. Unset/empty means no bot moderator.
 const MODERATOR_BOT_IDS = parseModeratorBotIds(process.env.MODERATOR_BOT_IDS);
+// Who !escalate pings inside the thread (the owner). Unset falls back to the
+// SUPPORT_ROLE_ID role ping. Value lives only in the server .env.
+const ESCALATION_USER_ID = (process.env.ESCALATION_USER_ID || '').trim();
 
 const THEME = '#16C9E8';
 const THREAD_LOGS_CHANNEL_ID = (process.env.THREAD_LOGS_CHANNEL_ID || process.env.LOG_CHANNEL_ID || '1572640189489348699').trim();
@@ -64,7 +71,7 @@ async function migrateDatabase() {
     const additions = {
         ticket_id: 'TEXT', created_at: 'INTEGER', closed_at: 'INTEGER',
         closure_reason: 'TEXT', closed_by: 'TEXT', last_moderator_message_at: 'INTEGER',
-        inactivity_warning_sent_at: 'INTEGER', assigned_mod_id: 'TEXT',
+        inactivity_warning_sent_at: 'INTEGER', assigned_mod_id: 'TEXT', responder_ids: 'TEXT',
         is_frozen: 'INTEGER', ban_expires_at: 'INTEGER'
     };
     for (const [name, type] of Object.entries(additions)) {
@@ -232,7 +239,7 @@ async function closeTicket(ticket, reasonInput, options = {}) {
         await deleteTicketThread(thread, `Terminal support ticket closed: ${reason}`.slice(0, 512));
 
         const updateResult = await run(
-            "UPDATE threads SET status = ?, closed_at = ?, closure_reason = ?, closed_by = ?, assigned_mod_id = NULL WHERE user_id = ? AND status = 'open'",
+            "UPDATE threads SET status = ?, closed_at = ?, closure_reason = ?, closed_by = ?, assigned_mod_id = NULL, responder_ids = NULL WHERE user_id = ? AND status = 'open'",
             ['closed', now, reason, closedByDb, current.user_id]
         );
         if (updateResult.changes !== 1) {
@@ -317,7 +324,7 @@ async function allocateTicket(userId, productKey, initialMessage) {
         const now = Date.now();
         await run("INSERT OR REPLACE INTO bot_settings (key, value) VALUES ('last_ticket_id', ?)", [ticketId]);
         const updated = await run(`UPDATE threads SET ticket_id = ?, status = ?, category = ?, initial_message = ?, created_at = ?,
-            thread_channel_id = NULL, closed_at = NULL, closure_reason = NULL, closed_by = NULL, last_moderator_message_at = NULL, inactivity_warning_sent_at = NULL, assigned_mod_id = NULL, is_frozen = 0, ban_expires_at = NULL, last_interaction_time = ?
+            thread_channel_id = NULL, closed_at = NULL, closure_reason = NULL, closed_by = NULL, last_moderator_message_at = NULL, inactivity_warning_sent_at = NULL, assigned_mod_id = NULL, responder_ids = NULL, is_frozen = 0, ban_expires_at = NULL, last_interaction_time = ?
             WHERE user_id = ? AND status = 'awaiting-product'`,
             [ticketId, 'creating', productKey, initialMessage, now, now, userId]);
         if (updated.changes !== 1) throw new Error('Ticket state changed concurrently');
@@ -358,7 +365,9 @@ async function sendModmailHelp(message) {
             { name: '!unban', value: 'Unbans the user and closes/deletes the ticket thread.' },
             { name: '!close [reason]', value: 'Closes and deletes the current ticket thread with an optional reason.' },
             { name: '!freeze', value: 'Pauses the automatic inactivity closure timer for this thread.' },
-            { name: '!unfreeze', value: 'Resumes the automatic inactivity closure timer for this thread.' }
+            { name: '!unfreeze', value: 'Resumes the automatic inactivity closure timer for this thread.' },
+            { name: '!note [message]', value: 'Internal staff note. Stays in this thread, never sent to the user. Ping mods/Jewel inside the note to reach them.' },
+            { name: '!escalate [reason]', value: 'Freeze this ticket and ping the owner inside the thread for help. Not sent to the user.' }
         )
         .setFooter(`Requested by ${message.author.tag}`, message.author.displayAvatarURL({ dynamic: true }))
         .setTimestamp();
@@ -388,9 +397,11 @@ client.on('messageCreate', async message => {
             if (thread) {
                 clearInactivityTimer(ticket.ticket_id);
                 await run('UPDATE threads SET last_interaction_time = ?, last_moderator_message_at = NULL, inactivity_warning_sent_at = NULL WHERE user_id = ?', [Date.now(), ticket.user_id]);
+                const pingIds = pingIdsForTicket(ticket);
                 await thread.send({
-                    ...(ticket.assigned_mod_id ? { content: `<@${ticket.assigned_mod_id}>`, allowedMentions: { users: [ticket.assigned_mod_id] } } : {}),
-                    embeds: [userMessageEmbed(message.author, message.content)]
+                    ...(pingIds.length ? { content: pingIds.map(id => `<@${id}>`).join(' ') } : {}),
+                    embeds: [userMessageEmbed(message.author, message.content)],
+                    allowedMentions: pingIds.length ? { users: pingIds } : { parse: [] }
                 });
                 return;
             }
@@ -480,7 +491,7 @@ client.on('messageCreate', async message => {
             await deleteTicketThread(message.channel, 'Ban lifted, thread deleted');
 
             await run(
-                "UPDATE threads SET status = 'closed', closed_at = ?, closure_reason = ?, closed_by = ?, assigned_mod_id = NULL, ban_expires_at = NULL WHERE user_id = ?",
+                "UPDATE threads SET status = 'closed', closed_at = ?, closure_reason = ?, closed_by = ?, assigned_mod_id = NULL, responder_ids = NULL, ban_expires_at = NULL WHERE user_id = ?",
                 [now, 'Ban lifted', message.author.id, ticket.user_id]
             );
             await uploadTranscript(
@@ -514,6 +525,54 @@ client.on('messageCreate', async message => {
         } finally {
             closingTickets.delete(ticket.user_id);
         }
+        return;
+    }
+
+    const internalMatch = trimmed.match(/^!(note|escalate)(?:\s+([\s\S]*))?$/i);
+    if (internalMatch && (ticket.status === 'open' || ticket.status === 'blocked')) {
+        const command = internalMatch[1].toLowerCase();
+        if (!canRunCommand(command)) {
+            return message.reply('You need the Manage Threads permission to use internal notes.');
+        }
+        const text = (internalMatch[2] || '').trim();
+        if (!text) {
+            await message.channel.send(`Usage: !${command} <message> — internal only, never sent to the user.`).catch(() => null);
+            return;
+        }
+        if (command === 'escalate' && ticket.status === 'open') {
+            frozenThreads.add(ticket.user_id);
+            clearInactivityTimer(ticket.ticket_id);
+            await run('UPDATE threads SET is_frozen = 1 WHERE user_id = ?', [ticket.user_id]);
+        }
+        const notePingIds = mentionedUserIds(text, { excludeIds: [ticket.user_id, message.author.id] });
+        const target = command === 'escalate'
+            ? escalationTarget({ escalationUserId: ESCALATION_USER_ID, supportRoleIds: getSupportNotificationConfig().roleIds })
+            : { userIds: [], roleIds: [] };
+        const pingUserIds = [...new Set([...target.userIds, ...notePingIds])];
+        const pingContent = [
+            ...pingUserIds.map(id => `<@${id}>`),
+            ...target.roleIds.map(id => `<@&${id}>`)
+        ].join(' ');
+        const embed = new MessageEmbed()
+            .setAuthor(message.author.username, message.author.displayAvatarURL({ dynamic: true }))
+            .setTitle(command === 'escalate' ? '🚨 Escalation — mod needed' : '📝 Internal note — not sent to user')
+            .setDescription(text.slice(0, 4096))
+            .setColor(command === 'escalate' ? '#FF6B35' : '#5B6B7A')
+            .setFooter(command === 'escalate'
+                ? 'Ticket frozen. Internal only — the user does not see this.'
+                : 'Internal only — the user does not see this.')
+            .setTimestamp();
+        await message.channel.send({
+            ...(pingContent ? { content: pingContent } : {}),
+            embeds: [embed],
+            allowedMentions: (pingUserIds.length || target.roleIds.length)
+                ? { users: pingUserIds, roles: target.roleIds }
+                : { parse: [] }
+        }).catch(error => console.error(`Internal ${command} failed for ticket ${ticket.ticket_id}:`, error.message));
+        // Remove the raw command so the thread only shows the marked note.
+        // If the bot lacks Manage Messages here, the original stays in the
+        // thread — it is still never forwarded to the user.
+        await message.delete().catch(() => null);
         return;
     }
 
@@ -570,9 +629,10 @@ client.on('messageCreate', async message => {
         .catch(error => console.error(`Message synchronization error for ticket ${ticket.ticket_id}:`, error.message));
     const now = Date.now();
     const assignedModId = nextAssignedModId(ticket, message.author, MODERATOR_BOT_IDS);
+    const responderIds = addResponderId(ticket.responder_ids, message.author.id);
     await run(
-        'UPDATE threads SET last_moderator_message_at = ?, inactivity_warning_sent_at = NULL, last_interaction_time = ?, assigned_mod_id = COALESCE(assigned_mod_id, ?) WHERE user_id = ?',
-        [now, now, assignedModId, ticket.user_id]
+        'UPDATE threads SET last_moderator_message_at = ?, inactivity_warning_sent_at = NULL, last_interaction_time = ?, assigned_mod_id = COALESCE(assigned_mod_id, ?), responder_ids = ? WHERE user_id = ?',
+        [now, now, assignedModId, responderIds, ticket.user_id]
     );
     scheduleInactivity({ ...ticket, assigned_mod_id: assignedModId, last_moderator_message_at: now });
 });
@@ -592,7 +652,9 @@ client.on('interactionCreate', async interaction => {
         if (!parent?.threads) throw new Error('The configured product channel does not support threads');
         const thread = await parent.threads.create({ name: allocation.ticketId, autoArchiveDuration: 1440, reason: `Terminal support ticket #${allocation.ticketId}` });
         await run('UPDATE threads SET thread_channel_id = ?, status = ? WHERE user_id = ?', [thread.id, 'open', interaction.user.id]);
-        await thread.send({ content: `<@${interaction.user.id}>`, embeds: [userMessageEmbed(interaction.user, ticket.initial_message).setTitle(`New ticket: #${allocation.ticketId} • ${product.label}`)] });
+        // No ping inside the thread on creation; the support-role ping in
+        // thread-logs (logTicketOpened) is the only creation notification.
+        await thread.send({ embeds: [userMessageEmbed(interaction.user, ticket.initial_message).setTitle(`New ticket: #${allocation.ticketId} • ${product.label}`)], allowedMentions: { parse: [] } });
         await interaction.editReply({ embeds: [
             supportEmbed('Support ticket created', `Your request for **${product.label}** is now open.\n\nTicket ID: \`${allocation.ticketId}\``),
             supportEmbed('Conversation instructions', 'Reply in this DM to continue the conversation. Our support team will respond here shortly.', '#5B6B7A')
