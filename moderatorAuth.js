@@ -111,11 +111,8 @@ function mentionedUserIds(text, { excludeIds = [] } = {}) {
     return ids;
 }
 
-// Who !escalate pings: the configured escalation user (the owner) when set,
-// otherwise the support role(s) from thread-logs notification config.
-function escalationTarget({ escalationUserId, supportRoleIds } = {}) {
-    const userId = String(escalationUserId || '').trim();
-    if (/^\d+$/.test(userId)) return { userIds: [userId], roleIds: [] };
+// Who !escalate pings: the existing SUPPORT_ROLE_ID role(s).
+function escalationTarget(supportRoleIds) {
     return { userIds: [], roleIds: parseResponderIds((supportRoleIds || []).join(',')) };
 }
 

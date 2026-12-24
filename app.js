@@ -18,9 +18,7 @@ const {
 // Allowlisted moderator bots (e.g. Jewel) may reply and run ticket commands
 // inside guild ticket threads only. Unset/empty means no bot moderator.
 const MODERATOR_BOT_IDS = parseModeratorBotIds(process.env.MODERATOR_BOT_IDS);
-// Who !escalate pings inside the thread (the owner). Unset falls back to the
-// SUPPORT_ROLE_ID role ping. Value lives only in the server .env.
-const ESCALATION_USER_ID = (process.env.ESCALATION_USER_ID || '').trim();
+// !escalate pings the existing SUPPORT_ROLE_ID role(s) inside the thread.
 
 const THEME = '#16C9E8';
 const THREAD_LOGS_CHANNEL_ID = (process.env.THREAD_LOGS_CHANNEL_ID || process.env.LOG_CHANNEL_ID || '1572640189489348699').trim();
@@ -546,7 +544,7 @@ client.on('messageCreate', async message => {
         }
         const notePingIds = mentionedUserIds(text, { excludeIds: [ticket.user_id, message.author.id] });
         const target = command === 'escalate'
-            ? escalationTarget({ escalationUserId: ESCALATION_USER_ID, supportRoleIds: getSupportNotificationConfig().roleIds })
+            ? escalationTarget(getSupportNotificationConfig().roleIds)
             : { userIds: [], roleIds: [] };
         const pingUserIds = [...new Set([...target.userIds, ...notePingIds])];
         const pingContent = [
