@@ -111,6 +111,12 @@ function mentionedUserIds(text, { excludeIds = [] } = {}) {
     return ids;
 }
 
+// A thread message containing any ping (user, role, @everyone/@here) is
+// staff-side only: it is never forwarded to the ticket owner.
+function containsPing(content) {
+    return /<@[!&]?\d+>|@everyone\b|@here\b/.test(String(content || ''));
+}
+
 // Who !escalate pings: the existing SUPPORT_ROLE_ID role(s).
 function escalationTarget(supportRoleIds) {
     return { userIds: [], roleIds: parseResponderIds((supportRoleIds || []).join(',')) };
@@ -129,5 +135,6 @@ module.exports = {
     addResponderId,
     pingIdsForTicket,
     mentionedUserIds,
+    containsPing,
     escalationTarget
 };

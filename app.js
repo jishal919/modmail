@@ -12,6 +12,7 @@ const {
     addResponderId,
     pingIdsForTicket,
     mentionedUserIds,
+    containsPing,
     escalationTarget
 } = require('./moderatorAuth');
 
@@ -621,6 +622,13 @@ client.on('messageCreate', async message => {
     }
 
     if (message.content.startsWith('!')) return;
+    if (containsPing(message.content)) {
+        await message.reply({
+            content: '🔒 **Not sent to the user** — this message contains a ping, so it stayed in this thread only. Remove the ping and resend if you want the user to see it, or use `!note` for staff-only messages.',
+            allowedMentions: { parse: [] }
+        }).catch(() => null);
+        return;
+    }
     const user = await client.users.fetch(ticket.user_id).catch(() => null);
     if (!user) return;
     await user.send({ embeds: [supportEmbed('Support Team', message.content || '*No text content*')] })
