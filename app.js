@@ -12,6 +12,7 @@ const {
     addResponderId,
     pingIdsForTicket,
     mentionedUserIds,
+    containsPing,
     escalationTarget
 } = require('./moderatorAuth');
 
@@ -76,6 +77,10 @@ async function migrateDatabase() {
         if (!names.has(name)) await run(`ALTER TABLE threads ADD COLUMN ${name} ${type}`);
     }
     await run('CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    await run(`CREATE TABLE IF NOT EXISTS forwarded_messages (
+        thread_message_id TEXT PRIMARY KEY, dm_message_id TEXT NOT NULL,
+        user_id TEXT NOT NULL, created_at INTEGER
+    )`);
 }
 
 function parseIdList(raw) {
@@ -365,7 +370,9 @@ async function sendModmailHelp(message) {
             { name: '!freeze', value: 'Pauses the automatic inactivity closure timer for this thread.' },
             { name: '!unfreeze', value: 'Resumes the automatic inactivity closure timer for this thread.' },
             { name: '!note [message]', value: 'Internal staff note. Stays in this thread, never sent to the user. Ping mods/Jewel inside the note to reach them.' },
-            { name: '!escalate [reason]', value: 'Freeze this ticket and ping the owner inside the thread for help. Not sent to the user.' }
+            { name: '!escalate [reason]', value: 'Freeze this ticket and ping the support role inside the thread for help. Not sent to the user.' },
+            { name: '!d (reply to a message)', value: 'Reply to a forwarded message with !d to delete it from the user\'s DM (edited to "This message was deleted.").' },
+            { name: 'Pings stay internal', value: 'A thread message containing a user/role ping is not sent to the user; it stays in this thread only.' }
         )
         .setFooter(`Requested by ${message.author.tag}`, message.author.displayAvatarURL({ dynamic: true }))
         .setTimestamp();
@@ -574,6 +581,32 @@ client.on('messageCreate', async message => {
         return;
     }
 
+    if (/^!d$/i.test(trimmed)) {
+        if (!canRunCommand('d')) {
+            return message.reply('You need the Manage Threads permission to delete a forwarded message.');
+        }
+        const targetId = message.reference?.messageId;
+        if (!targetId) {
+            return message.reply('Reply to the forwarded message with `!d` to delete it from the user\'s DM.');
+        }
+        const row = await get('SELECT * FROM forwarded_messages WHERE thread_message_id = ?', [targetId]).catch(() => null);
+        if (!row) {
+            return message.reply('That message was not forwarded to the user (or was sent before delete tracking), so there is nothing to delete.');
+        }
+        try {
+            const dmUser = await client.users.fetch(row.user_id);
+            const dmChannel = await dmUser.createDM();
+            const dmMessage = await dmChannel.messages.fetch(row.dm_message_id);
+            await dmMessage.edit({ content: '*This message was deleted.*', embeds: [] });
+            await run('DELETE FROM forwarded_messages WHERE thread_message_id = ?', [targetId]);
+            await message.reply({ content: '🗑️ Deleted from the user\'s DM.', allowedMentions: { parse: [] } }).catch(() => null);
+        } catch (error) {
+            console.error(`Delete forwarded message failed for ticket ${ticket.ticket_id}:`, error.message);
+            await message.reply('Could not delete that message from the user\'s DM. It may already be gone.').catch(() => null);
+        }
+        return;
+    }
+
     if (ticket.status !== 'open') return;
 
     if (/^!freeze(?:\s|$)/i.test(trimmed)) {
@@ -621,10 +654,21 @@ client.on('messageCreate', async message => {
     }
 
     if (message.content.startsWith('!')) return;
+    if (containsPing(message.content)) {
+        await message.reply({
+            content: '🔒 **Not sent to the user** — this message contains a ping, so it stayed in this thread only. Remove the ping and resend if you want the user to see it, or use `!note` for staff-only messages.',
+            allowedMentions: { parse: [] }
+        }).catch(() => null);
+        return;
+    }
     const user = await client.users.fetch(ticket.user_id).catch(() => null);
     if (!user) return;
-    await user.send({ embeds: [supportEmbed('Support Team', message.content || '*No text content*')] })
-        .catch(error => console.error(`Message synchronization error for ticket ${ticket.ticket_id}:`, error.message));
+    const sentDm = await user.send({ embeds: [supportEmbed('Support Team', message.content || '*No text content*')] })
+        .catch(error => { console.error(`Message synchronization error for ticket ${ticket.ticket_id}:`, error.message); return null; });
+    if (sentDm) {
+        await run('INSERT OR REPLACE INTO forwarded_messages (thread_message_id, dm_message_id, user_id, created_at) VALUES (?, ?, ?, ?)',
+            [message.id, sentDm.id, ticket.user_id, Date.now()]).catch(() => null);
+    }
     const now = Date.now();
     const assignedModId = nextAssignedModId(ticket, message.author, MODERATOR_BOT_IDS);
     const responderIds = addResponderId(ticket.responder_ids, message.author.id);
@@ -652,7 +696,7 @@ client.on('interactionCreate', async interaction => {
         await run('UPDATE threads SET thread_channel_id = ?, status = ? WHERE user_id = ?', [thread.id, 'open', interaction.user.id]);
         // No ping inside the thread on creation; the support-role ping in
         // thread-logs (logTicketOpened) is the only creation notification.
-        await thread.send({ embeds: [userMessageEmbed(interaction.user, ticket.initial_message).setTitle(`New ticket: #${allocation.ticketId} • ${product.label}`)], allowedMentions: { parse: [] } });
+        await thread.send({ embeds: [userMessageEmbed(interaction.user, ticket.initial_message).setTitle(`New ticket: #${allocation.ticketId} • ${product.label}`).setFooter('Use !modmailhelp to see how to use the Modmail bot')], allowedMentions: { parse: [] } });
         await interaction.editReply({ embeds: [
             supportEmbed('Support ticket created', `Your request for **${product.label}** is now open.\n\nTicket ID: \`${allocation.ticketId}\``),
             supportEmbed('Conversation instructions', 'Reply in this DM to continue the conversation. Our support team will respond here shortly.', '#5B6B7A')
