@@ -30,16 +30,10 @@ test('note pings honour user mentions except ticket owner and author', () => {
     assert.deepEqual(mentionedUserIds('no pings here'), []);
 });
 
-test('escalate pings the configured owner, else the support role', () => {
-    assert.deepEqual(
-        escalationTarget({ escalationUserId: OWNER, supportRoleIds: [ROLE] }),
-        { userIds: [OWNER], roleIds: [] }
-    );
-    assert.deepEqual(
-        escalationTarget({ escalationUserId: '', supportRoleIds: [ROLE] }),
-        { userIds: [], roleIds: [ROLE] }
-    );
-    assert.deepEqual(escalationTarget({}), { userIds: [], roleIds: [] });
+test('escalate pings the existing support role', () => {
+    assert.deepEqual(escalationTarget([ROLE]), { userIds: [], roleIds: [ROLE] });
+    assert.deepEqual(escalationTarget([]), { userIds: [], roleIds: [] });
+    assert.deepEqual(escalationTarget(), { userIds: [], roleIds: [] });
 });
 
 test('transcript marks internal notes and escalations INTERNAL', () => {
